@@ -5,21 +5,37 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.util.Base64;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.security.spec.InvalidKeySpecException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 public class DatabaseHelper extends SQLiteOpenHelper {
 
     // Database Configuration
     private static final String DATABASE_NAME = "InventoryApp.db";
-    private static final int DATABASE_VERSION = 1;
+    private static final int DATABASE_VERSION = 2;
+
+    // PBKDF2 Cryptographic Configuration
+    private static final String HASH_ALGORITHM = "PBKDF2WithHmacSHA256";
+    private static final int SALT_BYTES = 16;
+    private static final int HASH_BITS = 256;
+    private static final int ITERATIONS = 65536;
 
     // Users Table
     public static final String TABLE_USERS = "users";
     public static final String COL_USER_ID = "user_id";
     public static final String COL_USERNAME = "username";
     public static final String COL_PASSWORD = "password";
+    public static final String COL_SALT = "password_salt";
 
     // Inventory Items Table
     public static final String TABLE_ITEMS = "inventory_items";
@@ -39,7 +55,8 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         String createUsersTable = "CREATE TABLE " + TABLE_USERS + " (" +
                 COL_USER_ID + " INTEGER PRIMARY KEY AUTOINCREMENT, " +
                 COL_USERNAME + " TEXT UNIQUE, " +
-                COL_PASSWORD + " TEXT)";
+                COL_PASSWORD + " TEXT, " +
+                COL_SALT + " TEXT)";
         db.execSQL(createUsersTable);
 
         String createItemsTable = "CREATE TABLE " + TABLE_ITEMS + " (" +
@@ -60,19 +77,50 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     // ==========================================
+    // Cryptographic Helpers (Salted PBKDF2)
+    // ==========================================
+
+    private byte[] generateSalt() {
+        byte[] salt = new byte[SALT_BYTES];
+        new SecureRandom().nextBytes(salt);
+        return salt;
+    }
+
+    private byte[] hashPassword(char[] passwordChars, byte[] salt) {
+        PBEKeySpec spec = new PBEKeySpec(passwordChars, salt, ITERATIONS, HASH_BITS);
+        try {
+            SecretKeyFactory factory = SecretKeyFactory.getInstance(HASH_ALGORITHM);
+            return factory.generateSecret(spec).getEncoded();
+        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
+            throw new IllegalStateException("PBKDF2 key derivation failed", e);
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    // ==========================================
     // Authentication Operations
     // ==========================================
 
     public boolean registerUser(String username, String password) {
-        if (username == null || username.trim().isEmpty() || password == null || password.trim().isEmpty()) {
+        if (username == null || username.trim().isEmpty() || password == null || password.isEmpty()) {
             return false;
         }
-        SQLiteDatabase db = this.getWritableDatabase();
-        ContentValues cv = new ContentValues();
-        cv.put(COL_USERNAME, username.trim());
-        cv.put(COL_PASSWORD, password);
-        long result = db.insert(TABLE_USERS, null, cv);
-        return result != -1;
+        char[] passwordChars = password.toCharArray();
+        try {
+            byte[] salt = generateSalt();
+            byte[] hash = hashPassword(passwordChars, salt);
+
+            SQLiteDatabase db = this.getWritableDatabase();
+            ContentValues cv = new ContentValues();
+            cv.put(COL_USERNAME, username.trim());
+            cv.put(COL_PASSWORD, Base64.encodeToString(hash, Base64.NO_WRAP));
+            cv.put(COL_SALT, Base64.encodeToString(salt, Base64.NO_WRAP));
+            long result = db.insert(TABLE_USERS, null, cv);
+            return result != -1;
+        } finally {
+            Arrays.fill(passwordChars, '\0');
+        }
     }
 
     public boolean checkUserCredentials(String username, String password) {
@@ -81,12 +129,25 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         }
         SQLiteDatabase db = this.getReadableDatabase();
         Cursor cursor = null;
+        char[] passwordChars = password.toCharArray();
         try {
-            cursor = db.query(TABLE_USERS, new String[]{COL_USER_ID},
-                    COL_USERNAME + "=? AND " + COL_PASSWORD + "=?",
-                    new String[]{username.trim(), password}, null, null, null);
-            return (cursor != null && cursor.getCount() > 0);
+            cursor = db.query(TABLE_USERS, new String[]{COL_PASSWORD, COL_SALT},
+                    COL_USERNAME + "=?",
+                    new String[]{username.trim()}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                String storedHashB64 = cursor.getString(cursor.getColumnIndexOrThrow(COL_PASSWORD));
+                String storedSaltB64 = cursor.getString(cursor.getColumnIndexOrThrow(COL_SALT));
+                if (storedHashB64 == null || storedSaltB64 == null) {
+                    return false;
+                }
+                byte[] storedHash = Base64.decode(storedHashB64, Base64.NO_WRAP);
+                byte[] storedSalt = Base64.decode(storedSaltB64, Base64.NO_WRAP);
+                byte[] candidateHash = hashPassword(passwordChars, storedSalt);
+                return MessageDigest.isEqual(storedHash, candidateHash);
+            }
+            return false;
         } finally {
+            Arrays.fill(passwordChars, '\0');
             if (cursor != null) {
                 cursor.close();
             }
